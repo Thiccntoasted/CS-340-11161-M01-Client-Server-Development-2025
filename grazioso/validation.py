@@ -48,6 +48,10 @@ SORTABLE_FIELDS = frozenset([
     "sex_upon_outcome", "age_upon_outcome_in_weeks", "rec_num",
 ])
 
+# The GeoJSON field backing the 2dsphere index. It is written but never used as
+# caller-supplied query input, so it is validated structurally on writes only.
+GEO_FIELD = "location"
+
 MAX_LIMIT = 1000
 DEFAULT_LIMIT = 500
 MAX_STRING_LENGTH = 200
@@ -175,6 +179,49 @@ def validate_filter(raw):
     return clean
 
 
+def validate_point(value):
+    """Validate a GeoJSON Point.
+
+    This is the one nested structure the layer accepts, so it is checked field by
+    field rather than trusted: the type must be exactly "Point", the coordinates
+    must be two finite numbers, and they must be in [longitude, latitude] order
+    and within range. A malformed point would otherwise fail at index build time
+    with an error far away from the code that wrote it.
+    """
+    if not isinstance(value, dict):
+        raise ValidationError(
+            "%s: expected a GeoJSON object, got %s" % (GEO_FIELD, type(value).__name__)
+        )
+    if set(value) != {"type", "coordinates"}:
+        raise ValidationError(
+            "%s: a GeoJSON Point has exactly the keys 'type' and 'coordinates'"
+            % GEO_FIELD
+        )
+    if value.get("type") != "Point":
+        raise ValidationError(
+            "%s: only Point geometry is supported, got %r" % (GEO_FIELD, value.get("type"))
+        )
+
+    coordinates = value.get("coordinates")
+    if not isinstance(coordinates, (list, tuple)) or len(coordinates) != 2:
+        raise ValidationError(
+            "%s: coordinates must be a [longitude, latitude] pair" % GEO_FIELD
+        )
+
+    longitude = _coerce_scalar("%s.longitude" % GEO_FIELD, coordinates[0], float)
+    latitude = _coerce_scalar("%s.latitude" % GEO_FIELD, coordinates[1], float)
+    if not -180.0 <= longitude <= 180.0:
+        raise ValidationError(
+            "%s: longitude %s is outside [-180, 180]. GeoJSON is "
+            "[longitude, latitude], not [latitude, longitude]." % (GEO_FIELD, longitude)
+        )
+    if not -90.0 <= latitude <= 90.0:
+        raise ValidationError(
+            "%s: latitude %s is outside [-90, 90]" % (GEO_FIELD, latitude)
+        )
+    return {"type": "Point", "coordinates": [longitude, latitude]}
+
+
 def validate_document(raw):
     """Validate a document being written.
 
@@ -193,6 +240,9 @@ def validate_document(raw):
 
     clean = {}
     for field, value in raw.items():
+        if field == GEO_FIELD:
+            clean[field] = validate_point(value)
+            continue
         expected = FILTERABLE_FIELDS.get(field)
         if expected is None:
             # Descriptive fields that are stored but never used as query input.

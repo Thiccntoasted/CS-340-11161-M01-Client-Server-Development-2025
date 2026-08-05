@@ -1,0 +1,30 @@
+# Environment / secrets
+.env
+.env.local
+*.pem
+*.key
+secrets.json
+
+# Local MongoDB instance used for the least-privilege demo
+.mongo-data/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Tooling
+.pytest_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

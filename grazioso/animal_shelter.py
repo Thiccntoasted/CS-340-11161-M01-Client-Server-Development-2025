@@ -171,33 +171,39 @@ class AnimalShelter(object):
     # ------------------------------------------------------------------
 
     def find_rescue_candidates(self, category_key=None, extra_filter=None,
-                               search=None, sort=None, limit=None):
+                               search=None, search_mode=queries.SEARCH_TEXT,
+                               sort=None, limit=None):
         """Records for a rescue category, filtered and projected by MongoDB."""
         pipeline = queries.records_pipeline(
             category_key=category_key, extra_filter=extra_filter,
-            search=search, sort=sort, limit=limit,
+            search=search, search_mode=search_mode, sort=sort, limit=limit,
         )
         return self._aggregate(pipeline, "find_rescue_candidates")
 
-    def breed_counts(self, category_key=None, extra_filter=None, search=None, top=None):
+    def breed_counts(self, category_key=None, extra_filter=None, search=None,
+                     search_mode=queries.SEARCH_TEXT, top=None):
         """Counts by breed, grouped in the database."""
         pipeline = queries.breed_counts_pipeline(
             category_key=category_key, extra_filter=extra_filter,
-            search=search, top=top,
+            search=search, search_mode=search_mode, top=top,
         )
         return self._aggregate(pipeline, "breed_counts")
 
-    def outcome_counts(self, category_key=None, extra_filter=None, search=None):
+    def outcome_counts(self, category_key=None, extra_filter=None, search=None,
+                       search_mode=queries.SEARCH_TEXT):
         """Counts and percentages by outcome type."""
         pipeline = queries.outcome_counts_pipeline(
-            category_key=category_key, extra_filter=extra_filter, search=search
+            category_key=category_key, extra_filter=extra_filter,
+            search=search, search_mode=search_mode,
         )
         return self._aggregate(pipeline, "outcome_counts")
 
-    def summary(self, category_key=None, extra_filter=None, search=None):
+    def summary(self, category_key=None, extra_filter=None, search=None,
+                search_mode=queries.SEARCH_TEXT):
         """The analytics view: totals, distinct breeds, top breeds, type split."""
         pipeline = queries.summary_pipeline(
-            category_key=category_key, extra_filter=extra_filter, search=search
+            category_key=category_key, extra_filter=extra_filter,
+            search=search, search_mode=search_mode,
         )
         rows = self._aggregate(pipeline, "summary")
         if not rows:
@@ -208,11 +214,12 @@ class AnimalShelter(object):
             }
         return rows[0]
 
-    def map_points(self, category_key=None, extra_filter=None, search=None, limit=None):
+    def map_points(self, category_key=None, extra_filter=None, search=None,
+                   search_mode=queries.SEARCH_TEXT, limit=None):
         """Just the coordinates and labels the map needs."""
         pipeline = queries.geo_pipeline(
             category_key=category_key, extra_filter=extra_filter,
-            search=search, limit=limit,
+            search=search, search_mode=search_mode, limit=limit,
         )
         return self._aggregate(pipeline, "map_points")
 
@@ -233,6 +240,44 @@ class AnimalShelter(object):
         """Full-text search on name using the text index."""
         pipeline = queries.records_pipeline(search=term, limit=limit)
         return self._aggregate(pipeline, "text_search")
+
+    def resolve_search_mode(self, category_key=None, search=None):
+        """Decide which name-search strategy to use for this term.
+
+        The text index only matches whole words, so "Mar" finds nothing even
+        though "Marina" exists. Rather than make the search box look broken, try
+        the indexed text search first and fall back to an anchored prefix regex
+        only when it returns nothing.
+
+        The cost is one cheap probe query per selection change, and the fallback
+        path is a collection scan. That is an accepted trade: the common case
+        (a whole name) stays index-served, and the scan is bounded by $limit.
+        """
+        if not search:
+            return queries.SEARCH_TEXT
+        probe = self._aggregate(
+            [
+                {"$match": queries.build_match(category_key, None, search,
+                                               queries.SEARCH_TEXT)},
+                {"$limit": 1},
+                {"$project": {"_id": 1}},
+            ],
+            "resolve_search_mode",
+        )
+        return queries.SEARCH_TEXT if probe else queries.SEARCH_PREFIX
+
+    def validate_selection(self, category_key=None, search=None):
+        """Check a UI selection without running the real query.
+
+        Lets the dashboard reject a bad category or search term once, up front,
+        instead of having every chart callback discover the same problem. The
+        rules stay in this layer; the dashboard only reports the outcome.
+        """
+        search = (search or "").strip() or None
+        # Raises ValidationError for a bad category or an unusable search term.
+        queries.build_match(category_key, None, search, queries.SEARCH_TEXT)
+        mode = self.resolve_search_mode(category_key, search)
+        return {"category": category_key, "search": search, "mode": mode}
 
     # ------------------------------------------------------------------
     # diagnostics

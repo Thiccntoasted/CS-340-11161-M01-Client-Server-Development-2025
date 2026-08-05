@@ -15,6 +15,7 @@ from types import MappingProxyType
 
 from .errors import ValidationError
 from .validation import (
+    build_name_search,
     validate_filter,
     validate_limit,
     validate_sort,
@@ -130,7 +131,21 @@ def rescue_match_stage(category_key):
     return category.match_stage()
 
 
-def build_match(category_key=None, extra_filter=None, search=None):
+# Two ways to search a name, with different costs:
+#
+#   TEXT   - "$text" against name_text_idx. Index-served, but MongoDB text search
+#            matches whole words, so "Mar" does not find "Marina".
+#   PREFIX - an anchored, escaped regex on name. Handles partial input, but there
+#            is no plain ascending index on name, so it is a collection scan.
+#            Acceptable only because it is capped by $limit and used as a
+#            fallback, not as the primary path.
+SEARCH_TEXT = "text"
+SEARCH_PREFIX = "prefix"
+SEARCH_MODES = (SEARCH_TEXT, SEARCH_PREFIX)
+
+
+def build_match(category_key=None, extra_filter=None, search=None,
+                search_mode=SEARCH_TEXT):
     """Combine a rescue category, an extra field filter, and a name search.
 
     The category comes from a trusted allowlist; extra_filter and search come
@@ -143,17 +158,25 @@ def build_match(category_key=None, extra_filter=None, search=None):
             match[field] = value
 
     if search:
-        match["$text"] = {"$search": validate_text_search(search)}
+        if search_mode not in SEARCH_MODES:
+            raise ValidationError(
+                "search_mode must be one of %s, got %r" % (", ".join(SEARCH_MODES),
+                                                           search_mode)
+            )
+        if search_mode == SEARCH_TEXT:
+            match["$text"] = {"$search": validate_text_search(search)}
+        else:
+            match["name"] = build_name_search(search)
 
     return match
 
 
 def records_pipeline(category_key=None, extra_filter=None, search=None,
-                     sort=None, limit=None):
+                     search_mode=SEARCH_TEXT, sort=None, limit=None):
     """Pipeline for the data table: filter, sort and trim, all server-side."""
     pipeline = []
 
-    match = build_match(category_key, extra_filter, search)
+    match = build_match(category_key, extra_filter, search, search_mode)
     if match:
         pipeline.append({"$match": match})
 
@@ -166,7 +189,8 @@ def records_pipeline(category_key=None, extra_filter=None, search=None,
     return pipeline
 
 
-def breed_counts_pipeline(category_key=None, extra_filter=None, search=None, top=None):
+def breed_counts_pipeline(category_key=None, extra_filter=None, search=None,
+                          search_mode=SEARCH_TEXT, top=None):
     """Counts by breed, computed by MongoDB.
 
     The baseline pulled every matching document back and ran
@@ -174,7 +198,7 @@ def breed_counts_pipeline(category_key=None, extra_filter=None, search=None, top
     regardless of how many animals are in the collection.
     """
     pipeline = []
-    match = build_match(category_key, extra_filter, search)
+    match = build_match(category_key, extra_filter, search, search_mode)
     if match:
         pipeline.append({"$match": match})
 
@@ -187,10 +211,11 @@ def breed_counts_pipeline(category_key=None, extra_filter=None, search=None, top
     return pipeline
 
 
-def outcome_counts_pipeline(category_key=None, extra_filter=None, search=None):
+def outcome_counts_pipeline(category_key=None, extra_filter=None, search=None,
+                            search_mode=SEARCH_TEXT):
     """Counts by outcome type, with the share of the total worked out in the database."""
     pipeline = []
-    match = build_match(category_key, extra_filter, search)
+    match = build_match(category_key, extra_filter, search, search_mode)
     if match:
         pipeline.append({"$match": match})
 
@@ -220,14 +245,15 @@ def outcome_counts_pipeline(category_key=None, extra_filter=None, search=None):
     return pipeline
 
 
-def summary_pipeline(category_key=None, extra_filter=None, search=None):
+def summary_pipeline(category_key=None, extra_filter=None, search=None,
+                     search_mode=SEARCH_TEXT):
     """One pass over the data producing several independent summaries.
 
     $facet runs each sub-pipeline against the same matched set, so the analytics
     view costs one round trip instead of four.
     """
     pipeline = []
-    match = build_match(category_key, extra_filter, search)
+    match = build_match(category_key, extra_filter, search, search_mode)
     if match:
         pipeline.append({"$match": match})
 
@@ -282,10 +308,11 @@ def summary_pipeline(category_key=None, extra_filter=None, search=None):
     return pipeline
 
 
-def geo_pipeline(category_key=None, extra_filter=None, search=None, limit=None):
+def geo_pipeline(category_key=None, extra_filter=None, search=None,
+                 search_mode=SEARCH_TEXT, limit=None):
     """Map points only, so the map does not pull whole documents it will not use."""
     pipeline = []
-    match = build_match(category_key, extra_filter, search)
+    match = build_match(category_key, extra_filter, search, search_mode)
     match["location_lat"] = match.get("location_lat", {"$ne": None})
     match["location_long"] = match.get("location_long", {"$ne": None})
     pipeline.append({"$match": match})
